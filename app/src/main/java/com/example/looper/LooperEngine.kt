@@ -17,9 +17,8 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Motor de loop simple: un hilo de audio que lee el micrófono y escribe la mezcla
- * en lockstep. Todo el tiempo se mide en muestras (sin temporizadores).
- *
+ * Motor de loop. Cada pista tiene su propia duración en compases (1, 2, 4 u 8).
+ * El reloj general dura lo que la pista más larga; las cortas se repiten solas.
  * Estados de pista: 0 = vacía, 2 = grabando, 3 = sonando.
  */
 class LooperEngine {
@@ -30,17 +29,16 @@ class LooperEngine {
         private const val CHUNK = 256
     }
 
-    // ---- Parámetros (se pueden cambiar desde la UI) ----
     @Volatile var bpm = 100
-    @Volatile var beats = 4          // numerador
-    @Volatile var denom = 4          // denominador
-    @Volatile var bars = 2           // compases del bucle
+    @Volatile var beats = 4
+    @Volatile var denom = 4
     @Volatile var metroOn = true
     @Volatile var metroVol = 0.5f
     @Volatile var monitorOn = true
     @Volatile var latencyMs = 0
+    @Volatile var masterVol = 1f
+    val fx = MasterFx(SR)
 
-    // ---- Estado visible para la UI ----
     @Volatile var running = false; private set
     @Volatile var position = 0; private set
     @Volatile var inputLevel = 0f; private set
@@ -50,31 +48,47 @@ class LooperEngine {
 
     val trackVol = FloatArray(TRACKS) { 1f }
     val trackMute = BooleanArray(TRACKS)
+    /** Duración de cada pista en compases. */
+    val trackBars = IntArray(TRACKS) { 2 }
 
     private val state = AtomicIntegerArray(TRACKS)
     private val data = arrayOfNulls<ShortArray>(TRACKS)
     @Volatile private var armedOver = false
     @Volatile private var thread: Thread? = null
 
-    // Undo de la última toma
     private var undoTrack = -1
     private var undoData: ShortArray? = null
     private var undoState = 0
 
-    // Clics del metrónomo
     private val clickHi = FloatArray(1500) { (sin(2 * PI * 1600 * it / SR) * exp(-it / 300.0)).toFloat() }
     private val clickLo = FloatArray(1500) { (sin(2 * PI * 1000 * it / SR) * exp(-it / 300.0)).toFloat() }
 
-    // ---- Utilidades de tiempo ----
+    // ---- Tiempo ----
     fun beatFrames(): Double = SR * 60.0 / bpm * 4.0 / denom
-    fun loopFrames(): Int = max(1, (beatFrames() * beats * bars).roundToInt())
+    fun barFrames(): Int = max(1, (beatFrames() * beats).roundToInt())
+    fun trackLen(t: Int): Int = barFrames() * trackBars[t]
     fun trackState(i: Int): Int = state.get(i)
     fun hasContent(): Boolean = (0 until TRACKS).any { state.get(it) != 0 }
 
+    /** El reloj general dura lo que la pista más larga en uso (1, 2, 4, 8 se dividen entre sí). */
+    private fun masterBars(): Int {
+        var m = 1
+        for (t in 0 until TRACKS) {
+            if (state.get(t) != 0 || armedTrack == t) m = max(m, trackBars[t])
+        }
+        return m
+    }
+
+    /** Cambia la duración de una pista (solo si está vacía). */
+    fun setTrackBars(t: Int, bars: Int) {
+        if (state.get(t) != 0 || armedTrack == t) return
+        trackBars[t] = bars
+        data[t] = null
+    }
+
     // ---- Control ----
-    /** Arma la grabación: empieza en el próximo primer tiempo del bucle. */
     fun arm(track: Int, overdub: Boolean) {
-        val len = loopFrames()
+        val len = trackLen(track)
         undoTrack = track
         undoData = data[track]?.copyOf()
         undoState = state.get(track)
@@ -173,14 +187,19 @@ class LooperEngine {
             val inBuf = ShortArray(CHUNK)
             val outBuf = ShortArray(CHUNK)
 
-            var total = loopFrames()
-            var pos = if (countIn) max(0, total - (beats * beatFrames()).roundToInt()) else 0
+            var barF = barFrames()
+            var total = barF * masterBars()
+            var pos = if (countIn) max(0, total - barF) else 0
+            var counting = countIn            // true durante el compás de cuenta previa
             var lastBeat = -1
             var clickIdx = Int.MAX_VALUE
             var clickAccent = false
             var recTrack = -1
             var recOver = false
             var recFrames = 0
+            var recStart = 0
+            var recLen = 1
+            var recLat = 0
 
             rec.startRecording()
             out.play()
@@ -189,30 +208,37 @@ class LooperEngine {
                 val n = rec.read(inBuf, 0, CHUNK)
                 if (n <= 0) continue
 
-                total = loopFrames()
-                val beatF = beatFrames()
-                val nBeats = beats * bars
-                val lat = min((latencyMs * SR / 1000), total / 2)
+                barF = barFrames()
+                total = barF * masterBars()
+                val beatInBarF = barF.toDouble() / beats
+                val latFrames = latencyMs * SR / 1000
                 var peakIn = 0
                 var peakOut = 0
 
                 for (i in 0 until n) {
-                    if (pos >= total) pos = 0
+                    if (pos >= total) {
+                        pos %= total
+                        counting = false
+                    }
 
-                    // Fin de grabación: una vuelta completa + latencia
-                    if (recTrack >= 0 && recFrames >= total + lat) {
+                    // Fin de grabación
+                    if (recTrack >= 0 && recFrames >= recLen + recLat) {
                         state.set(recTrack, 3)
                         recTrack = -1
                     }
-                    // Inicio de grabación en el primer tiempo del bucle
-                    if (pos == 0 && recTrack < 0) {
+                    // Inicio de grabación: en el próximo inicio de compás
+                    if (!counting && recTrack < 0 && pos % barF == 0) {
                         val a = armedTrack
                         if (a >= 0) {
+                            val len = barF * trackBars[a]
                             var d = data[a]
-                            if (d == null || d.size != total) { d = ShortArray(total); data[a] = d }
+                            if (d == null || d.size != len) { d = ShortArray(len); data[a] = d }
                             recOver = armedOver
                             if (!recOver) Arrays.fill(d, 0.toShort())
                             recTrack = a
+                            recLen = len
+                            recLat = min(latFrames, len / 2)
+                            recStart = pos
                             recFrames = 0
                             state.set(a, 2)
                             armedTrack = -1
@@ -220,21 +246,20 @@ class LooperEngine {
                     }
 
                     // Metrónomo
-                    val b = min((pos / beatF).toInt(), nBeats - 1)
+                    val b = min(((pos % barF) / beatInBarF).toInt(), beats - 1)
                     if (b != lastBeat) {
                         lastBeat = b
-                        if (metroOn) { clickIdx = 0; clickAccent = (b % beats == 0) }
+                        if (metroOn) { clickIdx = 0; clickAccent = (b == 0) }
                     }
 
                     var s = 0f
-                    // Reproducir pistas (antes de escribir, para no duplicar la toma)
                     for (t in 0 until TRACKS) {
                         val st = state.get(t)
                         val d = data[t]
-                        if (d != null && d.size == total && !trackMute[t] &&
+                        if (d != null && d.size == barF * trackBars[t] && !trackMute[t] &&
                             (st == 3 || (st == 2 && recOver && t == recTrack))
                         ) {
-                            s += d[pos] * trackVol[t]
+                            s += d[pos % d.size] * trackVol[t]
                         }
                     }
 
@@ -242,10 +267,9 @@ class LooperEngine {
                     val am = abs(mic)
                     if (am > peakIn) peakIn = am
 
-                    // Escribir la toma (desplazada por la latencia)
                     if (recTrack >= 0) {
-                        val idx = recFrames - lat
-                        if (idx in 0 until total) {
+                        if (recFrames >= recLat) {
+                            val idx = (recStart + recFrames - recLat) % recLen
                             val d = data[recTrack]!!
                             d[idx] = if (recOver) (d[idx] + mic).coerceIn(-32768, 32767).toShort()
                             else mic.toShort()
@@ -254,6 +278,7 @@ class LooperEngine {
                     }
 
                     if (monitorOn) s += mic * 0.8f
+                    s = fx.process(s / 32768f) * 32768f
 
                     if (clickIdx < 1500) {
                         val c = if (clickAccent) clickHi else clickLo
@@ -261,6 +286,7 @@ class LooperEngine {
                         clickIdx++
                     }
 
+                    s *= masterVol
                     val v = s.coerceIn(-32768f, 32767f)
                     val ao = abs(v.toInt())
                     if (ao > peakOut) peakOut = ao
@@ -274,7 +300,6 @@ class LooperEngine {
                 outputLevel = max(peakOut / 32768f, outputLevel * 0.85f)
             }
 
-            // Si se detuvo grabando, conserva lo grabado hasta ahora
             if (recTrack >= 0) state.set(recTrack, 3)
         } catch (ex: Exception) {
             error = "Error de audio: ${ex.message}"
