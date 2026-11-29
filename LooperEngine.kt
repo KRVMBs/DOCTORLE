@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import java.io.File
 import java.util.Arrays
 import java.util.concurrent.atomic.AtomicIntegerArray
 import kotlin.math.PI
@@ -17,16 +18,24 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Motor de loop. Cada pista tiene su propia duración en compases (1, 2, 4 u 8).
- * El reloj general dura lo que la pista más larga; las cortas se repiten solas.
+ * Motor de loop con 6 pistas. Cada pista tiene su duración en compases (1, 2, 4 u 8).
+ * Efectos en tres niveles: micrófono, cada pista y master.
  * Estados de pista: 0 = vacía, 2 = grabando, 3 = sonando.
  */
 class LooperEngine {
 
     companion object {
         const val SR = 44100
-        const val TRACKS = 4
+        const val TRACKS = 6
         private const val CHUNK = 256
+
+        // Calibración con beeps
+        private const val CAL_NOISE = 22050            // 0,5 s midiendo el ruido
+        private const val CAL_GAP = 26460              // 0,6 s entre beeps
+        private const val CAL_BEEP = 1764              // beep de 40 ms
+        private const val CAL_WINDOW = 19845           // ventana de escucha (0,45 s)
+        private const val CAL_COUNT = 8
+        private const val CAL_TOTAL = CAL_NOISE + CAL_COUNT * CAL_GAP
     }
 
     @Volatile var bpm = 100
@@ -37,7 +46,21 @@ class LooperEngine {
     @Volatile var monitorOn = true
     @Volatile var latencyMs = 0
     @Volatile var masterVol = 1f
-    val fx = MasterFx(SR)
+
+    // Reducción de ruido del micrófono
+    @Volatile var noiseOn = false
+    @Volatile var noiseThr = 0.02f
+
+    // Grabación de sesión en streaming
+    @Volatile private var session: SessionRecorder? = null
+    @Volatile var sessionClick = false
+    val sessionActive: Boolean get() = session != null
+    val sessionSeconds: Int get() = ((session?.frames ?: 0L) / SR).toInt()
+
+    // Efectos
+    val fxMaster = MasterFx(SR)
+    val fxMic = MasterFx(SR)
+    val fxTrack = Array(TRACKS) { MasterFx(SR) }
 
     @Volatile var running = false; private set
     @Volatile var position = 0; private set
@@ -46,9 +69,15 @@ class LooperEngine {
     @Volatile var armedTrack = -1; private set
     @Volatile var error: String? = null; private set
 
+    // Calibración: 0 reposo, 1 midiendo, 2 listo, 3 falló
+    @Volatile var calState = 0; private set
+    @Volatile var calProgress = 0; private set
+    @Volatile var calResultMs = 0; private set
+    @Volatile private var calRequest = false
+    @Volatile private var calAutoStop = false
+
     val trackVol = FloatArray(TRACKS) { 1f }
     val trackMute = BooleanArray(TRACKS)
-    /** Duración de cada pista en compases. */
     val trackBars = IntArray(TRACKS) { 2 }
 
     private val state = AtomicIntegerArray(TRACKS)
@@ -70,7 +99,6 @@ class LooperEngine {
     fun trackState(i: Int): Int = state.get(i)
     fun hasContent(): Boolean = (0 until TRACKS).any { state.get(it) != 0 }
 
-    /** El reloj general dura lo que la pista más larga en uso (1, 2, 4, 8 se dividen entre sí). */
     private fun masterBars(): Int {
         var m = 1
         for (t in 0 until TRACKS) {
@@ -79,7 +107,6 @@ class LooperEngine {
         return m
     }
 
-    /** Cambia la duración de una pista (solo si está vacía). */
     fun setTrackBars(t: Int, bars: Int) {
         if (state.get(t) != 0 || armedTrack == t) return
         trackBars[t] = bars
@@ -119,6 +146,64 @@ class LooperEngine {
     }
 
     fun clearAll() { for (i in 0 until TRACKS) clear(i) }
+
+    /**
+     * Mezcla offline para exportar. only = número de pista, o null para la mezcla completa.
+     * Devuelve null si hay una grabación en curso o no hay nada grabado.
+     */
+    fun render(only: Int?, repeats: Int): ShortArray? {
+        for (t in 0 until TRACKS) if (state.get(t) == 2) return null
+        var m = 0
+        for (t in 0 until TRACKS) if (state.get(t) != 0) m = max(m, trackBars[t])
+        if (m == 0) return null
+        if (only != null && state.get(only) == 0) return null
+        val barF = barFrames()
+        val total = barF * m
+        val acc = IntArray(total)
+        for (t in 0 until TRACKS) {
+            if (state.get(t) != 3) continue
+            if (only != null && only != t) continue
+            if (only == null && trackMute[t]) continue
+            val d = data[t] ?: continue
+            if (d.size != barF * trackBars[t]) continue
+            val gain = if (only == null) trackVol[t] else 1f
+            for (i in 0 until total) acc[i] += (d[i % d.size] * gain).toInt()
+        }
+        var peak = 0
+        for (v in acc) { val a = abs(v); if (a > peak) peak = a }
+        val scale = if (peak > 32767) 32767f / peak else 1f
+        val out = ShortArray(total * repeats)
+        for (i in out.indices) out[i] = (acc[i % total] * scale).toInt().coerceIn(-32768, 32767).toShort()
+        return out
+    }
+
+    /** Empieza a grabar en streaming todo lo que suena. */
+    fun startSession(file: File): Boolean {
+        if (session != null) return false
+        val rec = SessionRecorder(file, SR)
+        rec.start()
+        session = rec
+        return true
+    }
+
+    /** Termina la sesión y devuelve el archivo WAV (o null si quedó vacía). */
+    fun stopSession(): File? {
+        val rec = session ?: return null
+        session = null
+        return rec.finish()
+    }
+
+    /** Mide la latencia con beeps: el audífono debe estar pegado al micrófono. */
+    fun calibrate() {
+        if (calState == 1) return
+        calState = 1
+        calProgress = 0
+        calRequest = true
+        if (!running) {
+            calAutoStop = true
+            start(countIn = false)
+        }
+    }
 
     @Synchronized
     fun start(countIn: Boolean) {
@@ -186,11 +271,12 @@ class LooperEngine {
 
             val inBuf = ShortArray(CHUNK)
             val outBuf = ShortArray(CHUNK)
+            val sessBuf = ShortArray(CHUNK)
 
             var barF = barFrames()
             var total = barF * masterBars()
             var pos = if (countIn) max(0, total - barF) else 0
-            var counting = countIn            // true durante el compás de cuenta previa
+            var counting = countIn
             var lastBeat = -1
             var clickIdx = Int.MAX_VALUE
             var clickAccent = false
@@ -201,6 +287,20 @@ class LooperEngine {
             var recLen = 1
             var recLat = 0
 
+            // Filtro y puerta de ruido
+            var hpX = 0f
+            var hpY = 0f
+            var gEnv = 0f
+            var gGain = 0f
+
+            // Calibración
+            var calActive = false
+            var calFrame = 0
+            var noisePeak = 0
+            var calThr = 800
+            val calDelays = IntArray(CAL_COUNT)
+            val calSeen = BooleanArray(CAL_COUNT)
+
             rec.startRecording()
             out.play()
 
@@ -208,25 +308,82 @@ class LooperEngine {
                 val n = rec.read(inBuf, 0, CHUNK)
                 if (n <= 0) continue
 
+                if (calRequest) {
+                    calRequest = false
+                    calActive = true
+                    calFrame = 0
+                    noisePeak = 0
+                    Arrays.fill(calSeen, false)
+                    calProgress = 0
+                }
+
                 barF = barFrames()
                 total = barF * masterBars()
                 val beatInBarF = barF.toDouble() / beats
                 val latFrames = latencyMs * SR / 1000
+                val thrAbs = noiseThr * 32768f
                 var peakIn = 0
                 var peakOut = 0
 
                 for (i in 0 until n) {
+                    val raw = inBuf[i].toInt()
+                    val ar = abs(raw)
+                    if (ar > peakIn) peakIn = ar
+
+                    // ---------- Modo calibración: solo beeps ----------
+                    if (calActive) {
+                        val f = calFrame
+                        var o = 0f
+                        if (f < CAL_NOISE) {
+                            if (ar > noisePeak) noisePeak = ar
+                        } else {
+                            if (f == CAL_NOISE) calThr = max(noisePeak * 3, 800)
+                            val k = (f - CAL_NOISE) / CAL_GAP
+                            if (k < CAL_COUNT) {
+                                val off = (f - CAL_NOISE) % CAL_GAP
+                                if (off < CAL_BEEP) {
+                                    val env = min(1f, off / 44f) * min(1f, (CAL_BEEP - off) / 44f)
+                                    o = sin(2.0 * PI * 1000.0 * off / SR).toFloat() * env * 0.8f * 32767f
+                                }
+                                if (!calSeen[k] && off < CAL_WINDOW && ar > calThr) {
+                                    calSeen[k] = true
+                                    calDelays[k] = off
+                                    calProgress = calProgress + 1
+                                }
+                            }
+                        }
+                        calFrame++
+                        if (calFrame >= CAL_TOTAL) {
+                            val found = ArrayList<Int>()
+                            for (k in 0 until CAL_COUNT) if (calSeen[k]) found.add(calDelays[k])
+                            if (found.size >= 4) {
+                                found.sort()
+                                val med = found[found.size / 2]
+                                calResultMs = (med * 1000 / SR).coerceIn(0, 300)
+                                latencyMs = calResultMs
+                                calState = 2
+                            } else {
+                                calState = 3
+                            }
+                            calActive = false
+                            if (calAutoStop) { calAutoStop = false; running = false }
+                        }
+                        val ao0 = abs(o.toInt())
+                        if (ao0 > peakOut) peakOut = ao0
+                        outBuf[i] = o.toInt().toShort()
+                        continue
+                    }
+
+                    // ---------- Reloj y bucle ----------
                     if (pos >= total) {
                         pos %= total
                         counting = false
                     }
 
-                    // Fin de grabación
                     if (recTrack >= 0 && recFrames >= recLen + recLat) {
                         state.set(recTrack, 3)
                         recTrack = -1
                     }
-                    // Inicio de grabación: en el próximo inicio de compás
                     if (!counting && recTrack < 0 && pos % barF == 0) {
                         val a = armedTrack
                         if (a >= 0) {
@@ -252,6 +409,23 @@ class LooperEngine {
                         if (metroOn) { clickIdx = 0; clickAccent = (b == 0) }
                     }
 
+                    // Micrófono: reducción de ruido y efectos de entrada
+                    var m = raw.toFloat()
+                    if (noiseOn) {
+                        val hp = 0.9887f * (hpY + m - hpX)
+                        hpX = m
+                        hpY = hp
+                        m = hp
+                        val a = abs(m)
+                        gEnv = if (a > gEnv) a else gEnv * 0.9990f
+                        val target = if (gEnv > thrAbs) 1f else 0f
+                        gGain += (target - gGain) * (if (target > gGain) 0.02f else 0.0008f)
+                        m *= gGain
+                    }
+                    m = fxMic.process(m / 32768f) * 32768f
+                    val mic = m.toInt().coerceIn(-32768, 32767)
+
+                    // Pistas (con sus efectos)
                     var s = 0f
                     for (t in 0 until TRACKS) {
                         val st = state.get(t)
@@ -259,14 +433,13 @@ class LooperEngine {
                         if (d != null && d.size == barF * trackBars[t] && !trackMute[t] &&
                             (st == 3 || (st == 2 && recOver && t == recTrack))
                         ) {
-                            s += d[pos % d.size] * trackVol[t]
+                            var ts = d[pos % d.size] * trackVol[t]
+                            ts = fxTrack[t].process(ts / 32768f) * 32768f
+                            s += ts
                         }
                     }
 
-                    val mic = inBuf[i].toInt()
-                    val am = abs(mic)
-                    if (am > peakIn) peakIn = am
-
+                    // Grabar la toma (desplazada por la latencia)
                     if (recTrack >= 0) {
                         if (recFrames >= recLat) {
                             val idx = (recStart + recFrames - recLat) % recLen
@@ -278,7 +451,10 @@ class LooperEngine {
                     }
 
                     if (monitorOn) s += mic * 0.8f
-                    s = fx.process(s / 32768f) * 32768f
+
+                    // Efectos del master
+                    s = fxMaster.process(s / 32768f) * 32768f
+                    val dry = s
 
                     if (clickIdx < 1500) {
                         val c = if (clickAccent) clickHi else clickLo
@@ -287,6 +463,8 @@ class LooperEngine {
                     }
 
                     s *= masterVol
+                    sessBuf[i] = (if (sessionClick) s else dry * masterVol)
+                        .coerceIn(-32768f, 32767f).toInt().toShort()
                     val v = s.coerceIn(-32768f, 32767f)
                     val ao = abs(v.toInt())
                     if (ao > peakOut) peakOut = ao
@@ -295,6 +473,7 @@ class LooperEngine {
                 }
 
                 out.write(outBuf, 0, n)
+                if (!calActive) session?.push(sessBuf, n)
                 position = pos
                 inputLevel = max(peakIn / 32768f, inputLevel * 0.85f)
                 outputLevel = max(peakOut / 32768f, outputLevel * 0.85f)
@@ -312,6 +491,7 @@ class LooperEngine {
             position = 0
             inputLevel = 0f
             outputLevel = 0f
+            if (calState == 1) calState = 3
         }
     }
 }

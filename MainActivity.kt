@@ -2,6 +2,9 @@ package com.example.looper
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -18,12 +21,16 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -56,10 +63,15 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     private val engine = LooperEngine()
@@ -69,7 +81,7 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                Box(Modifier.fillMaxSize().background(Color(0xFF121212))) {
+                Box(Modifier.fillMaxSize().background(Color(0xFF121212)).systemBarsPadding()) {
                     LooperScreen(engine)
                 }
             }
@@ -84,12 +96,19 @@ class MainActivity : ComponentActivity() {
 
 private enum class Panel { SETTINGS, LOOPS, MIXER, FX }
 
+/** Estado compartido de exportaciones y sesiones guardadas. */
+class ExportUi {
+    var msg by mutableStateOf("")
+    var uri by mutableStateOf<Uri?>(null)
+    var busy by mutableStateOf(false)
+}
+
 private val SIGS = listOf(4 to 4, 3 to 4, 5 to 4, 7 to 4, 6 to 8, 5 to 8, 7 to 8, 9 to 8)
 private val FX_NAMES = listOf(
     "DISTORT", "LO-FI", "FLANGER", "PHASER", "FILTER", "DELAY",
     "REVERB", "RING", "TREM", "GRAIN", "VOX", "STEREO"
 )
-private const val FX_READY = 9   // los primeros 9 funcionan; el resto vendrá después
+private const val FX_READY = 9
 
 private val Orange = Color(0xFFFF9800)
 private val Green = Color(0xFF2E7D32)
@@ -127,58 +146,105 @@ fun LooperScreen(e: LooperEngine) {
     var selected by remember { mutableIntStateOf(0) }
     var panel by remember { mutableStateOf<Panel?>(null) }
     var masterVol by remember { mutableFloatStateOf(1f) }
+    val exportUi = remember { ExportUi() }
 
     fun needMic(action: () -> Unit) {
         if (hasMic) action() else launcher.launch(Manifest.permission.RECORD_AUDIO)
     }
 
-    Column(
-        Modifier.fillMaxSize().padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        // ---- Franja superior: tempo, pulsos, play y pistas ----
-        val bf = e.barFrames()
-        val cur = if (e.running)
-            ((e.position % bf) / (bf.toDouble() / e.beats)).toInt().coerceAtMost(e.beats - 1) else -1
-        Text(
-            "${e.bpm} BPM  ·  ${e.beats}/${e.denom}", color = Color.White, fontSize = 18.sp,
-            fontWeight = FontWeight.Bold, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center
-        )
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            repeat(e.beats) { i ->
-                Box(
-                    Modifier.weight(1f).height(14.dp).clip(RoundedCornerShape(4.dp))
-                        .background(if (i == cur) (if (i == 0) Orange else Color(0xFF66BB6A)) else Gray)
-                )
+    fun toggleSession() {
+        if (e.sessionActive) {
+            val f = e.stopSession()
+            if (f == null) {
+                exportUi.msg = "La sesión estaba vacía: no se guardó nada."
+                return
+            }
+            exportUi.busy = true
+            exportUi.msg = "Guardando sesión…"
+            exportUi.uri = null
+            Thread {
+                try {
+                    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                    val sv = Exporter.saveFile(ctx, "Looper_sesion_$stamp.wav", f)
+                    exportUi.uri = sv.uri
+                    exportUi.msg = "✔ Sesión guardada en ${sv.where}"
+                    f.delete()
+                } catch (ex: Exception) {
+                    exportUi.msg = "Error al guardar: ${ex.message}"
+                }
+                exportUi.busy = false
+            }.start()
+        } else if (!exportUi.busy) {
+            needMic {
+                e.start(countIn = false)
+                e.startSession(File(ctx.cacheDir, "sesion.wav"))
+                exportUi.msg = ""
             }
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            BigButton(if (e.running) "■" else "▶", Modifier.weight(1.2f), height = 52.dp) {
-                if (e.running) e.stop() else needMic { e.start(countIn = false) }
-            }
-            for (i in 0 until LooperEngine.TRACKS) {
-                val st = e.trackState(i)
-                val bg = when {
-                    e.armedTrack == i -> Orange
-                    st == 2 -> Red
-                    st == 3 && e.trackMute[i] -> Color(0xFF6D6A2A)
-                    st == 3 -> Green
-                    else -> Gray
+    }
+
+    BoxWithConstraints(Modifier.fillMaxSize().padding(10.dp)) {
+        val landscape = maxWidth > maxHeight
+        val compact = landscape || maxHeight < 560.dp
+        val btnH = if (compact) 50.dp else 64.dp
+
+        @Composable
+        fun Top() {
+            val bf = e.barFrames()
+            val cur = if (e.running)
+                ((e.position % bf) / (bf.toDouble() / e.beats)).toInt().coerceAtMost(e.beats - 1) else -1
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (e.sessionActive) {
+                    val sec = e.sessionSeconds
+                    Text(
+                        "● REC SESIÓN ${sec / 60}:${(sec % 60).toString().padStart(2, '0')}  ·  toca aquí para detener y guardar",
+                        color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Red)
+                            .clickable { toggleSession() }.padding(8.dp)
+                    )
                 }
-                Box(
-                    Modifier.weight(1f).height(52.dp).clip(RoundedCornerShape(10.dp)).background(bg)
-                        .border(if (selected == i) 3.dp else 0.dp, Color.White, RoundedCornerShape(10.dp))
-                        .clickable { selected = i },
-                    contentAlignment = Alignment.Center
-                ) { Text("${i + 1}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 20.sp) }
+                Text(
+                    "${e.bpm} BPM  ·  ${e.beats}/${e.denom}", color = Color.White, fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    repeat(e.beats) { i ->
+                        Box(
+                            Modifier.weight(1f).height(12.dp).clip(RoundedCornerShape(4.dp))
+                                .background(if (i == cur) (if (i == 0) Orange else Color(0xFF66BB6A)) else Gray)
+                        )
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    BigButton(if (e.running) "■" else "▶", Modifier.weight(1.3f), height = 48.dp) {
+                        if (e.running) e.stop() else needMic { e.start(countIn = false) }
+                    }
+                    for (i in 0 until LooperEngine.TRACKS) {
+                        val st = e.trackState(i)
+                        val bg = when {
+                            e.armedTrack == i -> Orange
+                            st == 2 -> Red
+                            st == 3 && e.trackMute[i] -> Color(0xFF6D6A2A)
+                            st == 3 -> Green
+                            else -> Gray
+                        }
+                        Box(
+                            Modifier.weight(1f).height(48.dp).clip(RoundedCornerShape(8.dp)).background(bg)
+                                .border(if (selected == i) 3.dp else 0.dp, Color.White, RoundedCornerShape(8.dp))
+                                .clickable { selected = i },
+                            contentAlignment = Alignment.Center
+                        ) { Text("${i + 1}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp) }
+                    }
+                }
             }
         }
 
-        // ---- Zona principal ----
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        @Composable
+        fun Main() {
             when (panel) {
                 null -> BigPad(
-                    e, selected,
+                    e, selected, small = compact,
                     onTap = {
                         val st = e.trackState(selected)
                         when {
@@ -190,34 +256,58 @@ fun LooperScreen(e: LooperEngine) {
                     },
                     onHold = { e.undo() }
                 )
-                Panel.SETTINGS -> SettingsPanel(e, phones)
-                Panel.LOOPS -> LoopsPanel(e, selected) { selected = it }
+                Panel.SETTINGS -> SettingsPanel(e, phones) { act -> needMic(act) }
+                Panel.LOOPS -> LoopsPanel(e, selected, exportUi, { toggleSession() }) { selected = it }
                 Panel.MIXER -> MixerPanel(e)
-                Panel.FX -> FxPanel(e)
+                Panel.FX -> FxPanel(e, selected, compact)
             }
         }
 
-        // ---- Volumen ----
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("VOLUMEN", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-            Slider(
-                value = masterVol, valueRange = 0f..1.5f,
-                onValueChange = { masterVol = it; e.masterVol = it },
-                modifier = Modifier.weight(1f).padding(start = 10.dp)
-            )
+        @Composable
+        fun Vol() {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("VOLUMEN", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Slider(
+                    value = masterVol, valueRange = 0f..1.5f,
+                    onValueChange = { masterVol = it; e.masterVol = it },
+                    modifier = Modifier.weight(1f).padding(start = 10.dp)
+                )
+            }
         }
 
-        // ---- Botonera ----
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val items = listOf("Settings" to Panel.SETTINGS, "Loops" to Panel.LOOPS, "Mixer" to Panel.MIXER, "FX" to Panel.FX)
-            items.forEach { (label, p) ->
-                val on = panel == p
-                val color = when {
-                    on -> Color(0xFF1976D2)
-                    p == Panel.FX && e.fx.active -> Orange
-                    else -> Btn
+        @Composable
+        fun Buttons() {
+            val anyFx = e.fxMaster.active || e.fxMic.active || e.fxTrack.any { it.active }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val items = listOf("Settings" to Panel.SETTINGS, "Loops" to Panel.LOOPS, "Mixer" to Panel.MIXER, "FX" to Panel.FX)
+                items.forEach { (label, p) ->
+                    val on = panel == p
+                    val color = when {
+                        on -> Color(0xFF1976D2)
+                        p == Panel.FX && anyFx -> Orange
+                        else -> Btn
+                    }
+                    BigButton(label, Modifier.weight(1f), color = color, height = btnH) { panel = if (on) null else p }
                 }
-                BigButton(label, Modifier.weight(1f), color = color) { panel = if (on) null else p }
+            }
+        }
+
+        if (landscape) {
+            Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Top()
+                    Spacer(Modifier.weight(1f))
+                    Vol()
+                    Buttons()
+                }
+                Box(Modifier.weight(1.4f).fillMaxHeight()) { Main() }
+            }
+        } else {
+            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Top()
+                Box(Modifier.weight(1f).fillMaxWidth()) { Main() }
+                Vol()
+                Buttons()
             }
         }
     }
@@ -229,7 +319,7 @@ fun BigButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     color: Color = Btn,
-    height: androidx.compose.ui.unit.Dp = 64.dp,
+    height: Dp = 64.dp,
     onClick: () -> Unit
 ) {
     Button(
@@ -237,12 +327,13 @@ fun BigButton(
         enabled = enabled,
         modifier = modifier.height(height),
         shape = RoundedCornerShape(12.dp),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp),
         colors = ButtonDefaults.buttonColors(containerColor = color)
-    ) { Text(text, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color.White) }
+    ) { Text(text, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color.White, textAlign = TextAlign.Center) }
 }
 
 @Composable
-fun BigPad(e: LooperEngine, selected: Int, onTap: () -> Unit, onHold: () -> Unit) {
+fun BigPad(e: LooperEngine, selected: Int, small: Boolean, onTap: () -> Unit, onHold: () -> Unit) {
     val tap by rememberUpdatedState(onTap)
     val hold by rememberUpdatedState(onHold)
     val st = e.trackState(selected)
@@ -264,34 +355,37 @@ fun BigPad(e: LooperEngine, selected: Int, onTap: () -> Unit, onHold: () -> Unit
         contentAlignment = Alignment.Center
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(title, fontSize = 44.sp, fontWeight = FontWeight.Bold, color = Color.White)
+            Text(title, fontSize = if (small) 32.sp else 44.sp, fontWeight = FontWeight.Bold, color = Color.White)
             Text(sub, fontSize = 16.sp, color = Color.White.copy(alpha = 0.85f))
             Text(
                 "toque: grabar / overdub   ·   mantener: deshacer",
-                fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f),
-                modifier = Modifier.padding(top = 16.dp)
+                fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f), textAlign = TextAlign.Center,
+                modifier = Modifier.padding(top = 12.dp, start = 12.dp, end = 12.dp)
             )
         }
     }
 }
 
 @Composable
-fun SettingsPanel(e: LooperEngine, phones: Boolean) {
+fun SettingsPanel(e: LooperEngine, phones: Boolean, needMic: (() -> Unit) -> Unit) {
     val locked = e.hasContent()
     var metroVol by remember { mutableFloatStateOf(e.metroVol) }
-    var latency by remember { mutableFloatStateOf(e.latencyMs.toFloat()) }
     var monitor by remember { mutableStateOf(e.monitorOn) }
+    var nrOn by remember { mutableStateOf(e.noiseOn) }
+    var nrThr by remember { mutableFloatStateOf(e.noiseThr) }
     val taps = remember { mutableListOf<Long>() }
 
     fun setBpm(v: Int) { if (!locked) e.bpm = v.coerceIn(30, 300) }
+    fun nudge(d: Int) { e.latencyMs = (e.latencyMs + d).coerceIn(0, 300) }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        Text("TEMPO", color = Color.White, fontWeight = FontWeight.Bold)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            BigButton("−", Modifier.weight(1f), enabled = !locked) { setBpm(e.bpm - 1) }
-            BigButton("TAP", Modifier.weight(1f), enabled = !locked) {
+            BigButton("−", Modifier.weight(1f), enabled = !locked, height = 56.dp) { setBpm(e.bpm - 1) }
+            BigButton("TAP", Modifier.weight(1f), enabled = !locked, height = 56.dp) {
                 val now = System.currentTimeMillis()
                 if (taps.isNotEmpty() && now - taps.last() > 2000) taps.clear()
                 taps.add(now)
@@ -301,7 +395,7 @@ fun SettingsPanel(e: LooperEngine, phones: Boolean) {
                     setBpm((60000.0 / avg).toInt())
                 }
             }
-            BigButton("+", Modifier.weight(1f), enabled = !locked) { setBpm(e.bpm + 1) }
+            BigButton("+", Modifier.weight(1f), enabled = !locked, height = 56.dp) { setBpm(e.bpm + 1) }
         }
         if (locked) Text("Borra las pistas (Loops) para cambiar tempo o compás", color = Orange, fontSize = 12.sp)
 
@@ -318,34 +412,116 @@ fun SettingsPanel(e: LooperEngine, phones: Boolean) {
         BigButton(
             if (e.metroOn) "🔔 METRÓNOMO: ENCENDIDO" else "🔕 METRÓNOMO: APAGADO",
             Modifier.fillMaxWidth(),
-            color = if (e.metroOn) Green else Color(0xFF616161)
+            color = if (e.metroOn) Green else Color(0xFF616161),
+            height = 56.dp
         ) { e.metroOn = !e.metroOn }
         Text("Volumen del metrónomo", color = Color.Gray, fontSize = 12.sp)
         Slider(value = metroVol, onValueChange = { metroVol = it; e.metroVol = it })
 
+        Text("MICRÓFONO", color = Color.White, fontWeight = FontWeight.Bold)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Escucharme (monitoreo)", color = Color.White, modifier = Modifier.weight(1f))
             Switch(checked = monitor, onCheckedChange = { monitor = it; e.monitorOn = it })
         }
-        Text("Compensación de latencia: ${latency.toInt()} ms", color = Color.Gray, fontSize = 12.sp)
-        Slider(value = latency, valueRange = 0f..300f, onValueChange = { latency = it; e.latencyMs = it.toInt() })
-
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Reducir ruido del micrófono", color = Color.White, modifier = Modifier.weight(1f))
+            Switch(checked = nrOn, onCheckedChange = { nrOn = it; e.noiseOn = it })
+        }
+        if (nrOn) {
+            Text(
+                "Sube la sensibilidad hasta que el ruido de fondo desaparezca cuando no tocas. Si te corta el sonido, bájala.",
+                color = Color.Gray, fontSize = 12.sp
+            )
+            Slider(value = nrThr, valueRange = 0.003f..0.15f, onValueChange = { nrThr = it; e.noiseThr = it })
+        }
         Text("Nivel de entrada", color = Color.Gray, fontSize = 12.sp)
         LinearProgressIndicator(
             progress = { e.inputLevel.coerceIn(0f, 1f) },
             color = if (e.inputLevel > 0.95f) Red else Color(0xFF66BB6A),
             modifier = Modifier.fillMaxWidth().height(10.dp)
         )
+
+        Text("CALIBRACIÓN (BEEPS)", color = Color.White, fontWeight = FontWeight.Bold)
+        Text(
+            "1) Sube el volumen y acerca un audífono al micrófono del teléfono.\n2) Pulsa MEDIR: suenan 8 beeps y la app calcula el retraso.\n3) Si tus grabaciones salen atrasadas, sube el valor; si salen adelantadas, bájalo.",
+            color = Color.Gray, fontSize = 12.sp
+        )
+        BigButton(
+            if (e.calState == 1) "MIDIENDO…  ${e.calProgress}/8" else "MEDIR CON BEEPS",
+            Modifier.fillMaxWidth(), enabled = e.calState != 1, color = Color(0xFF1976D2), height = 56.dp
+        ) { needMic { e.calibrate() } }
+        when (e.calState) {
+            2 -> Text("✔ Medido: ${e.calResultMs} ms", color = Color(0xFF66BB6A))
+            3 -> Text(
+                "No se oyeron los beeps. Acerca más el audífono al micrófono y sube el volumen.",
+                color = Orange, fontSize = 13.sp
+            )
+        }
+        Text("Latencia aplicada: ${e.latencyMs} ms", color = Color.White)
+        Slider(value = e.latencyMs.toFloat(), valueRange = 0f..300f, onValueChange = { e.latencyMs = it.toInt() })
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            BigButton("−10", Modifier.weight(1f), height = 48.dp) { nudge(-10) }
+            BigButton("−1", Modifier.weight(1f), height = 48.dp) { nudge(-1) }
+            BigButton("+1", Modifier.weight(1f), height = 48.dp) { nudge(1) }
+            BigButton("+10", Modifier.weight(1f), height = 48.dp) { nudge(10) }
+        }
+
         if (!phones) Text("⚠ Conecta audífonos para evitar acoples", color = Orange)
         e.error?.let { Text(it, color = Red) }
     }
 }
 
 @Composable
-fun LoopsPanel(e: LooperEngine, selected: Int, onSelect: (Int) -> Unit) {
+fun LoopsPanel(e: LooperEngine, selected: Int, ui: ExportUi, onToggleSession: () -> Unit, onSelect: (Int) -> Unit) {
+    val ctx = LocalContext.current
+    var repeats by remember { mutableIntStateOf(1) }
+    var clickInc by remember { mutableStateOf(e.sessionClick) }
+
+    // modo: 0 = mezcla, 1 = pista seleccionada, 2 = todas por separado
+    fun runExport(mode: Int) {
+        if (ui.busy) return
+        ui.busy = true
+        ui.msg = "Exportando…"
+        ui.uri = null
+        val sel = selected
+        val reps = repeats
+        Thread {
+            try {
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val base = "Looper_${e.bpm}bpm_$stamp"
+                val saved = ArrayList<Exporter.Saved>()
+                val jobs: List<Pair<Int?, String>> = when (mode) {
+                    0 -> listOf(null to "${base}_mezcla.wav")
+                    1 -> listOf(sel to "${base}_pista${sel + 1}.wav")
+                    else -> (0 until LooperEngine.TRACKS).filter { e.trackState(it) == 3 }
+                        .map { it to "${base}_pista${it + 1}.wav" }
+                }
+                for ((only, name) in jobs) {
+                    val pcm = e.render(only, reps)
+                    if (pcm == null) {
+                        ui.msg = "No hay nada para exportar, o hay una grabación en curso."
+                        ui.busy = false
+                        return@Thread
+                    }
+                    saved.add(Exporter.save(ctx, name, Exporter.wavBytes(pcm, LooperEngine.SR)))
+                }
+                if (saved.isEmpty()) {
+                    ui.msg = "No hay pistas grabadas para exportar."
+                } else {
+                    ui.uri = saved.last().uri
+                    ui.msg = "✔ Guardado en ${saved.last().where}" +
+                        if (saved.size > 1) " (+${saved.size - 1} más)" else ""
+                }
+            } catch (ex: Exception) {
+                ui.msg = "Error al exportar: ${ex.message}"
+            }
+            ui.busy = false
+        }.start()
+    }
+
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         for (i in 0 until LooperEngine.TRACKS) {
             val st = e.trackState(i)
@@ -360,10 +536,9 @@ fun LoopsPanel(e: LooperEngine, selected: Int, onSelect: (Int) -> Unit) {
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Gray)
                     .border(if (selected == i) 2.dp else 0.dp, Color.White, RoundedCornerShape(12.dp))
-                    .clickable { onSelect(i) }.padding(10.dp)
+                    .clickable { onSelect(i) }.padding(8.dp)
             ) {
-                Text("PISTA ${i + 1} · $label", color = Color.White, fontWeight = FontWeight.Bold)
-                Text("Duración en compases", color = Color.Gray, fontSize = 11.sp)
+                Text("PISTA ${i + 1} · $label · ${e.trackBars[i]} comp.", color = Color.White, fontWeight = FontWeight.Bold)
                 Row(
                     Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -371,13 +546,13 @@ fun LoopsPanel(e: LooperEngine, selected: Int, onSelect: (Int) -> Unit) {
                     listOf(1, 2, 4, 8).forEach { b ->
                         val on = e.trackBars[i] == b
                         Box(
-                            Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(8.dp))
+                            Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(8.dp))
                                 .background(if (on) Color.White else Color(0xFF444444))
                                 .clickable(enabled = canEdit) { e.setTrackBars(i, b) },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                "$b", fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                                "$b", fontWeight = FontWeight.Bold, fontSize = 15.sp,
                                 color = if (on) Color.Black else if (canEdit) Color.White else Color.Gray
                             )
                         }
@@ -385,13 +560,67 @@ fun LoopsPanel(e: LooperEngine, selected: Int, onSelect: (Int) -> Unit) {
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     BigButton(
-                        if (e.trackMute[i]) "SONIDO" else "MUTE", Modifier.weight(1f), height = 44.dp
+                        if (e.trackMute[i]) "SONIDO" else "MUTE", Modifier.weight(1f), height = 42.dp
                     ) { e.trackMute[i] = !e.trackMute[i] }
-                    BigButton("BORRAR", Modifier.weight(1f), height = 44.dp) { e.clear(i) }
+                    BigButton("BORRAR", Modifier.weight(1f), height = 42.dp) { e.clear(i) }
                 }
             }
         }
-        BigButton("BORRAR TODO", Modifier.fillMaxWidth(), color = Red) { e.clearAll() }
+        Text("GRABAR SESIÓN EN VIVO", color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
+        Text(
+            "Graba en un WAV todo lo que suena, incluidos los efectos que tocas con el pad FX. Se va escribiendo en el teléfono mientras tocas. También puedes detenerla tocando el aviso rojo de arriba.",
+            color = Color.Gray, fontSize = 12.sp
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Incluir el metrónomo", color = Color.White, modifier = Modifier.weight(1f))
+            Switch(checked = clickInc, onCheckedChange = { clickInc = it; e.sessionClick = it })
+        }
+        BigButton(
+            if (e.sessionActive) "■ DETENER Y GUARDAR" else "● GRABAR SESIÓN",
+            Modifier.fillMaxWidth(), enabled = !ui.busy,
+            color = if (e.sessionActive) Red else Color(0xFFC62828), height = 56.dp
+        ) { onToggleSession() }
+
+        Text("EXPORTAR A WAV", color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
+        Text(
+            "Mezcla de las pistas grabadas (volumen y mute incluidos). No incluye los efectos que tocas en vivo: para eso usa GRABAR SESIÓN.",
+            color = Color.Gray, fontSize = 12.sp
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(1, 2, 4).forEach { r ->
+                val on = repeats == r
+                Box(
+                    Modifier.weight(1f).height(38.dp).clip(RoundedCornerShape(8.dp))
+                        .background(if (on) Color.White else Color(0xFF444444))
+                        .clickable { repeats = r },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        if (r == 1) "1 vuelta" else "$r vueltas", fontWeight = FontWeight.Bold, fontSize = 13.sp,
+                        color = if (on) Color.Black else Color.White
+                    )
+                }
+            }
+        }
+        BigButton("EXPORTAR MEZCLA", Modifier.fillMaxWidth(), enabled = !ui.busy, color = Color(0xFF1976D2), height = 52.dp) { runExport(0) }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            BigButton("PISTA ${selected + 1}", Modifier.weight(1f), enabled = !ui.busy, height = 48.dp) { runExport(1) }
+            BigButton("TODAS POR SEPARADO", Modifier.weight(1f), enabled = !ui.busy, height = 48.dp) { runExport(2) }
+        }
+        if (ui.msg.isNotEmpty()) Text(ui.msg, color = if (ui.msg.startsWith("✔")) Color(0xFF66BB6A) else Orange, fontSize = 13.sp)
+        val shareUri = ui.uri
+        if (shareUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            BigButton("COMPARTIR", Modifier.fillMaxWidth(), height = 48.dp) {
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "audio/wav"
+                    putExtra(Intent.EXTRA_STREAM, shareUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                ctx.startActivity(Intent.createChooser(send, "Compartir audio"))
+            }
+        }
+
+        BigButton("BORRAR TODO", Modifier.fillMaxWidth(), color = Red, height = 52.dp) { e.clearAll() }
     }
 }
 
@@ -400,7 +629,7 @@ fun MixerPanel(e: LooperEngine) {
     val vols = remember { mutableStateListOf<Float>().apply { addAll(e.trackVol.toList()) } }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         for (i in 0 until LooperEngine.TRACKS) {
             Text("Pista ${i + 1}", color = Color.White, fontWeight = FontWeight.Bold)
@@ -412,7 +641,7 @@ fun MixerPanel(e: LooperEngine) {
             color = if (e.inputLevel > 0.95f) Red else Color(0xFF66BB6A),
             modifier = Modifier.fillMaxWidth().height(10.dp)
         )
-        Text("Nivel de salida", color = Color.Gray, fontSize = 12.sp)
+        Text("Nivel de salida", color = Color.Gray, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
         LinearProgressIndicator(
             progress = { e.outputLevel.coerceIn(0f, 1f) },
             color = if (e.outputLevel > 0.95f) Red else Color(0xFF42A5F5),
@@ -422,14 +651,40 @@ fun MixerPanel(e: LooperEngine) {
 }
 
 @Composable
-fun FxPanel(e: LooperEngine) {
-    var fxIdx by remember { mutableIntStateOf(e.fx.effect) }
-    var hold by remember { mutableStateOf(false) }
-    var px by remember { mutableFloatStateOf(0.5f) }
-    var py by remember { mutableFloatStateOf(0.5f) }
+fun FxPanel(e: LooperEngine, selected: Int, compact: Boolean) {
+    // 0 = micrófono, 1 = loop (pista seleccionada), 2 = master
+    var target by remember { mutableIntStateOf(2) }
+    val fx = when (target) {
+        0 -> e.fxMic
+        1 -> e.fxTrack[selected]
+        else -> e.fxMaster
+    }
+    var fxIdx by remember(target, selected) { mutableIntStateOf(fx.effect) }
+    var hold by remember(target, selected) { mutableStateOf(fx.active) }
+    var px by remember(target, selected) { mutableFloatStateOf(fx.x) }
+    var py by remember(target, selected) { mutableFloatStateOf(fx.y) }
     var touching by remember { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val cols = if (compact) 6 else 4
+    val rows = 12 / cols
+    val cellH = if (compact) 38.dp else 46.dp
+
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            val names = listOf("🎤 MIC", "🔁 LOOP ${selected + 1}", "🎧 MASTER")
+            val actives = listOf(e.fxMic.active, e.fxTrack[selected].active, e.fxMaster.active)
+            names.forEachIndexed { i, n ->
+                BigButton(
+                    n, Modifier.weight(1f), height = 44.dp,
+                    color = when {
+                        target == i -> Color(0xFF1976D2)
+                        actives[i] -> Orange
+                        else -> Btn
+                    }
+                ) { target = i }
+            }
+        }
+
         Box(
             Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(14.dp))
                 .background(Color(0xFFB71C1C))
@@ -440,7 +695,7 @@ fun FxPanel(e: LooperEngine) {
                         drawLine(Color.White.copy(alpha = 0.12f), Offset(w * k / 8f, 0f), Offset(w * k / 8f, h))
                         drawLine(Color.White.copy(alpha = 0.12f), Offset(0f, h * k / 8f), Offset(w, h * k / 8f))
                     }
-                    if (touching || e.fx.active) {
+                    if (touching || fx.active) {
                         val cx = px * w
                         val cy = (1f - py) * h
                         drawLine(Color(0xFFFFEB3B), Offset(cx, 0f), Offset(cx, h), strokeWidth = 3f)
@@ -448,7 +703,7 @@ fun FxPanel(e: LooperEngine) {
                         drawCircle(Color(0xFFFFEB3B), 28f, Offset(cx, cy))
                     }
                 }
-                .pointerInput(hold) {
+                .pointerInput(hold, fx) {
                     awaitPointerEventScope {
                         while (true) {
                             val ev = awaitPointerEvent()
@@ -457,12 +712,12 @@ fun FxPanel(e: LooperEngine) {
                                 val nx = (ch.position.x / size.width).coerceIn(0f, 1f)
                                 val ny = 1f - (ch.position.y / size.height).coerceIn(0f, 1f)
                                 px = nx; py = ny
-                                e.fx.x = nx; e.fx.y = ny
-                                e.fx.active = true
+                                fx.x = nx; fx.y = ny
+                                fx.active = true
                                 touching = true
                             } else {
                                 touching = false
-                                if (!hold) e.fx.active = false
+                                if (!hold) fx.active = false
                             }
                             ch.consume()
                         }
@@ -480,24 +735,24 @@ fun FxPanel(e: LooperEngine) {
             Text("HOLD (el efecto sigue al soltar)", color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f))
             Switch(checked = hold, onCheckedChange = {
                 hold = it
-                if (!it) e.fx.active = false
+                if (!it) fx.active = false
             })
         }
 
-        for (row in 0 until 3) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (col in 0 until 4) {
-                    val idx = row * 4 + col
+        for (row in 0 until rows) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                for (col in 0 until cols) {
+                    val idx = row * cols + col
                     val ready = idx < FX_READY
                     val on = fxIdx == idx
                     Box(
-                        Modifier.weight(1f).height(46.dp).clip(RoundedCornerShape(8.dp))
+                        Modifier.weight(1f).height(cellH).clip(RoundedCornerShape(8.dp))
                             .background(if (on) Color(0xFF26C6DA) else Color(0xFF333333))
-                            .clickable(enabled = ready) { fxIdx = idx; e.fx.effect = idx },
+                            .clickable(enabled = ready) { fxIdx = idx; fx.effect = idx },
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            FX_NAMES[idx], fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                            FX_NAMES[idx], fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1,
                             color = if (!ready) Color(0xFF666666) else if (on) Color.Black else Color.White
                         )
                     }

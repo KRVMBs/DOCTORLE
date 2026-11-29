@@ -22,6 +22,7 @@ class MasterFx(private val sr: Int) {
     private var py = 0.5f
     private var amt = 0f
     private var lastEffect = -1
+    private var bypassed = true
     private var phase = 0.0
 
     private var holdCount = 0
@@ -78,6 +79,8 @@ class MasterFx(private val sr: Int) {
 
     /** Procesa una muestra normalizada (-1 a 1). */
     fun process(inp: Float): Float {
+        if (!active && amt < 0.001f) { bypassed = true; return inp }
+        if (bypassed) { reset(); bypassed = false; lastEffect = effect }
         if (effect != lastEffect) { reset(); lastEffect = effect }
         px += (x - px) * 0.003f
         py += (y - py) * 0.003f
