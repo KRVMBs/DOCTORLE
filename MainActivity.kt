@@ -17,6 +17,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -55,9 +56,11 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -72,17 +75,22 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 class MainActivity : ComponentActivity() {
-    private val engine = LooperEngine()
+    private val engine by lazy { LooperEngine(applicationContext) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
+                var splash by remember { mutableStateOf(true) }
                 Box(Modifier.fillMaxSize().background(Color(0xFF121212)).systemBarsPadding()) {
                     LooperScreen(engine)
+                    if (splash) Splash { splash = false }
                 }
             }
         }
@@ -91,6 +99,33 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         engine.stop()
         super.onDestroy()
+    }
+}
+
+/** Pantalla de bienvenida: se desvanece sola o al tocarla. */
+@Composable
+fun Splash(onDone: () -> Unit) {
+    var fade by remember { mutableFloatStateOf(1f) }
+    LaunchedEffect(Unit) {
+        delay(2200)
+        while (fade > 0f) {
+            fade = (fade - 0.05f).coerceAtLeast(0f)
+            delay(20)
+        }
+        onDone()
+    }
+    Box(
+        Modifier.fillMaxSize().alpha(fade).background(Color(0xFF121212)).clickable { onDone() },
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("LOOPER", fontSize = 46.sp, fontWeight = FontWeight.Bold, color = Color(0xFF00E5FF))
+            Text("Creado por Claude con Doctor Le", fontSize = 16.sp, color = Color.White)
+            Text("Hecho en Chile 🇨🇱", fontSize = 14.sp, color = Color.Gray)
+        }
     }
 }
 
@@ -384,6 +419,7 @@ fun SettingsPanel(e: LooperEngine, phones: Boolean, needMic: (() -> Unit) -> Uni
     var nrOn by remember { mutableStateOf(e.noiseOn) }
     var nrThr by remember { mutableFloatStateOf(e.noiseThr) }
     var stopSync by remember { mutableStateOf(e.stopSync) }
+    var gain by remember { mutableFloatStateOf(e.inputGain) }
     val taps = remember { mutableListOf<Long>() }
 
     fun setBpm(v: Int) { if (!locked) e.bpm = v.coerceIn(30, 300) }
@@ -443,6 +479,12 @@ fun SettingsPanel(e: LooperEngine, phones: Boolean, needMic: (() -> Unit) -> Uni
             Text("Escucharme (monitoreo)", color = Color.White, modifier = Modifier.weight(1f))
             Switch(checked = monitor, onCheckedChange = { monitor = it; e.monitorOn = it })
         }
+        Text(
+            "Si al tocar oyes un eco o retraso en tus audífonos, apaga el monitoreo: es el retraso del micrófono del teléfono.",
+            color = Color.Gray, fontSize = 12.sp
+        )
+        Text("Ganancia del micrófono: ${"%.1f".format(gain)}x", color = Color.White)
+        Slider(value = gain, valueRange = 0.5f..8f, onValueChange = { gain = it; e.inputGain = it })
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Reducir ruido del micrófono", color = Color.White, modifier = Modifier.weight(1f))
             Switch(checked = nrOn, onCheckedChange = { nrOn = it; e.noiseOn = it })
@@ -461,22 +503,19 @@ fun SettingsPanel(e: LooperEngine, phones: Boolean, needMic: (() -> Unit) -> Uni
             modifier = Modifier.fillMaxWidth().height(10.dp)
         )
 
-        Text("CALIBRACIÓN (BEEPS)", color = Color.White, fontWeight = FontWeight.Bold)
+        Text("CALIBRACIÓN (2 BEEPS)", color = Color.White, fontWeight = FontWeight.Bold)
         Text(
-            "1) Sube el volumen y acerca un audífono al micrófono del teléfono.\n2) Pulsa MEDIR: suenan 8 beeps y la app calcula el retraso.\n3) Si tus grabaciones salen atrasadas, sube el valor; si salen adelantadas, bájalo.",
+            "1) Sube el volumen y pega un audífono al micrófono del teléfono.\n" +
+                "2) Pulsa MEDIR: suenan 2 beeps (se repiten 4 veces).\n" +
+                "3) Abajo, azul = los beeps y rojo = lo que oyó el micrófono. Arrastra el dedo hacia los lados sobre el dibujo, o usa los botones, hasta que la barra de abajo se ponga VERDE.\n" +
+                "4) Vuelve a calibrar si cambias de audífonos.",
             color = Color.Gray, fontSize = 12.sp
         )
         BigButton(
-            if (e.calState == 1) "MIDIENDO…  ${e.calProgress}/8" else "MEDIR CON BEEPS",
+            if (e.calState == 1) "MIDIENDO…  ${e.calProgress}/4" else "MEDIR CON 2 BEEPS",
             Modifier.fillMaxWidth(), enabled = e.calState != 1, color = Color(0xFF1976D2), height = 56.dp
         ) { needMic { e.calibrate() } }
-        when (e.calState) {
-            2 -> Text("✔ Medido: ${e.calResultMs} ms", color = Color(0xFF66BB6A))
-            3 -> Text(
-                "No se oyeron los beeps. Acerca más el audífono al micrófono y sube el volumen.",
-                color = Orange, fontSize = 13.sp
-            )
-        }
+        CalibrationView(e)
         Text("Latencia aplicada: ${e.latencyMs} ms", color = Color.White)
         Slider(value = e.latencyMs.toFloat(), valueRange = 0f..300f, onValueChange = { e.latencyMs = it.toInt() })
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -485,9 +524,104 @@ fun SettingsPanel(e: LooperEngine, phones: Boolean, needMic: (() -> Unit) -> Uni
             BigButton("+1", Modifier.weight(1f), height = 48.dp) { nudge(1) }
             BigButton("+10", Modifier.weight(1f), height = 48.dp) { nudge(10) }
         }
+        Text(
+            "Audio: ${e.sr} Hz · ráfaga ${e.burst} · buffer ${e.diagBufFrames} (${e.diagBufFrames * 1000 / e.sr} ms) · cortes: ${e.diagUnder}",
+            color = Color.Gray, fontSize = 11.sp
+        )
 
         if (!phones) Text("⚠ Conecta audífonos para evitar acoples", color = Orange)
         e.error?.let { Text(it, color = Red) }
+    }
+}
+
+private fun segments(env: FloatArray, thr: Float): List<IntArray> {
+    val out = ArrayList<IntArray>()
+    var st = -1
+    for (i in env.indices) {
+        if (env[i] >= thr) { if (st < 0) st = i }
+        else if (st >= 0) { out.add(intArrayOf(st, i)); st = -1 }
+    }
+    if (st >= 0) out.add(intArrayOf(st, env.size))
+    return out
+}
+
+/** Azul = beeps de referencia, rojo = lo que oyó el micrófono, abajo = superposición (verde si coincide). */
+@Composable
+fun CalibrationView(e: LooperEngine) {
+    val range = 520f
+    var acc by remember { mutableFloatStateOf(0f) }
+    val env = e.calEnv
+    val lat = e.latencyMs
+    val onset = e.calOnsetMs
+    val has = env.isNotEmpty()
+    val err = if (onset >= 0) onset - lat else null
+    val aligned = err != null && abs(err) <= 1
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(
+            Modifier.fillMaxWidth().height(150.dp).clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFF1E1E1E))
+                .pointerInput(Unit) {
+                    detectHorizontalDragGestures { change, dx ->
+                        change.consume()
+                        acc += -dx * range / size.width
+                        val d = acc.toInt()
+                        if (d != 0) {
+                            e.latencyMs = (e.latencyMs + d).coerceIn(0, 300)
+                            acc -= d
+                        }
+                    }
+                }
+                .drawBehind {
+                    val w = size.width
+                    val h = size.height
+                    val rowH = h / 3f
+                    fun px(ms: Float) = ms / range * w
+                    val blue = Color(0xFF1EB4D8)
+                    val red = Color(0xFFFF3D1F)
+                    val refs = listOf(0f to 60f, 120f to 180f)
+                    val segs = if (has) segments(env, 0.4f) else emptyList()
+
+                    for ((a, b) in refs)
+                        drawRect(blue, Offset(px(a), 6f), Size(px(b) - px(a), rowH - 12f))
+
+                    for (sg in segs) {
+                        val a = sg[0] - lat.toFloat()
+                        val b = sg[1] - lat.toFloat()
+                        drawRect(red, Offset(px(a), rowH + 6f), Size(px(b) - px(a), rowH - 12f))
+                    }
+
+                    val y3 = 2 * rowH + 6f
+                    val h3 = rowH - 12f
+                    if (aligned) {
+                        for ((a, b) in refs)
+                            drawRect(Color(0xFF7ED321), Offset(px(a), y3), Size(px(b) - px(a), h3))
+                    } else {
+                        for ((a, b) in refs)
+                            drawRect(blue, Offset(px(a), y3), Size(px(b) - px(a), h3))
+                        for (sg in segs) {
+                            val a = sg[0] - lat.toFloat()
+                            val b = sg[1] - lat.toFloat()
+                            drawRect(red.copy(alpha = 0.6f), Offset(px(a), y3), Size(px(b) - px(a), h3))
+                            for ((ra, rb) in refs) {
+                                val ia = max(a, ra)
+                                val ib = min(b, rb)
+                                if (ib > ia)
+                                    drawRect(Color(0xFFFF7F50), Offset(px(ia), y3), Size(px(ib) - px(ia), h3))
+                            }
+                        }
+                    }
+                }
+        )
+        val msg = when {
+            e.calState == 1 -> "Midiendo…"
+            !has -> "Todavía no hay captura. Pulsa MEDIR."
+            aligned -> "✔ Alineado: lo que oyes y lo que graba coinciden."
+            err != null && err > 0 -> "Falta ${err} ms: sube la latencia."
+            err != null -> "Sobran ${-err} ms: baja la latencia."
+            else -> "Arrastra hasta que las barras coincidan."
+        }
+        Text(msg, color = if (aligned) Color(0xFF7ED321) else Orange, fontSize = 13.sp)
     }
 }
 
@@ -523,7 +657,7 @@ fun LoopsPanel(e: LooperEngine, selected: Int, ui: ExportUi, onToggleSession: ()
                         ui.busy = false
                         return@Thread
                     }
-                    saved.add(Exporter.save(ctx, name, Exporter.wavBytes(pcm, LooperEngine.SR)))
+                    saved.add(Exporter.save(ctx, name, Exporter.wavBytes(pcm, e.sr)))
                 }
                 if (saved.isEmpty()) {
                     ui.msg = "No hay pistas grabadas para exportar."
