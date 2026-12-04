@@ -249,7 +249,7 @@ fun LooperScreen(e: LooperEngine) {
                         val st = e.trackState(selected)
                         when {
                             e.armedTrack == selected -> e.cancelArm()
-                            st == 2 -> {}
+                            st == 2 -> e.requestStop()
                             st == 0 -> needMic { e.arm(selected, false) }
                             else -> needMic { e.arm(selected, true) }
                         }
@@ -343,9 +343,19 @@ fun BigPad(e: LooperEngine, selected: Int, small: Boolean, onTap: () -> Unit, on
     val sub: String
     when {
         armed -> { bg = Orange; title = "ARMADA"; sub = "empieza en el próximo compás" }
-        st == 2 -> { bg = Red; title = "● GRABANDO"; sub = "pista ${selected + 1}" }
-        st == 0 -> { bg = Color(0xFFC62828); title = "REC"; sub = "pista ${selected + 1} · ${e.trackBars[selected]} compases" }
-        else -> { bg = Green; title = "OVERDUB"; sub = "pista ${selected + 1} · ${e.trackBars[selected]} compases" }
+        st == 2 -> {
+            bg = Red
+            title = if (e.stopPending) "CERRANDO…" else "■ STOP"
+            sub = if (e.stopPending) "termina al final del compás" else "grabando · compás ${e.recBar} · toca para cerrar"
+        }
+        st == 0 -> {
+            bg = Color(0xFFC62828); title = "REC"
+            sub = "pista ${selected + 1} · " + (if (e.trackBars[selected] == 0) "duración LIBRE" else "${e.trackBars[selected]} compases")
+        }
+        else -> {
+            bg = Green; title = "OVERDUB"
+            sub = "pista ${selected + 1} · ${e.trackLenF[selected] / e.barFrames()} compases"
+        }
     }
     Box(
         Modifier.fillMaxSize().clip(RoundedCornerShape(24.dp)).background(bg)
@@ -358,7 +368,7 @@ fun BigPad(e: LooperEngine, selected: Int, small: Boolean, onTap: () -> Unit, on
             Text(title, fontSize = if (small) 32.sp else 44.sp, fontWeight = FontWeight.Bold, color = Color.White)
             Text(sub, fontSize = 16.sp, color = Color.White.copy(alpha = 0.85f))
             Text(
-                "toque: grabar / overdub   ·   mantener: deshacer",
+                "toque: grabar · STOP · overdub   ·   mantener: deshacer",
                 fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f), textAlign = TextAlign.Center,
                 modifier = Modifier.padding(top = 12.dp, start = 12.dp, end = 12.dp)
             )
@@ -373,6 +383,7 @@ fun SettingsPanel(e: LooperEngine, phones: Boolean, needMic: (() -> Unit) -> Uni
     var monitor by remember { mutableStateOf(e.monitorOn) }
     var nrOn by remember { mutableStateOf(e.noiseOn) }
     var nrThr by remember { mutableFloatStateOf(e.noiseThr) }
+    var stopSync by remember { mutableStateOf(e.stopSync) }
     val taps = remember { mutableListOf<Long>() }
 
     fun setBpm(v: Int) { if (!locked) e.bpm = v.coerceIn(30, 300) }
@@ -418,6 +429,15 @@ fun SettingsPanel(e: LooperEngine, phones: Boolean, needMic: (() -> Unit) -> Uni
         Text("Volumen del metrónomo", color = Color.Gray, fontSize = 12.sp)
         Slider(value = metroVol, onValueChange = { metroVol = it; e.metroVol = it })
 
+        Text("GRABACIÓN", color = Color.White, fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("STOP sincronizado (cierra al terminar el compás)", color = Color.White, modifier = Modifier.weight(1f))
+            Switch(checked = stopSync, onCheckedChange = { stopSync = it; e.stopSync = it })
+        }
+        Text(
+            "Apagado = STOP inmediato: corta justo cuando pulsas y el resto del compás queda en silencio. Las pistas en modo LIBRE duran lo que grabes, en compases enteros.",
+            color = Color.Gray, fontSize = 12.sp
+        )
         Text("MICRÓFONO", color = Color.White, fontWeight = FontWeight.Bold)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Escucharme (monitoreo)", color = Color.White, modifier = Modifier.weight(1f))
@@ -538,12 +558,14 @@ fun LoopsPanel(e: LooperEngine, selected: Int, ui: ExportUi, onToggleSession: ()
                     .border(if (selected == i) 2.dp else 0.dp, Color.White, RoundedCornerShape(12.dp))
                     .clickable { onSelect(i) }.padding(8.dp)
             ) {
-                Text("PISTA ${i + 1} · $label · ${e.trackBars[i]} comp.", color = Color.White, fontWeight = FontWeight.Bold)
+                val lenTxt = if (e.trackLenF[i] > 0) "${e.trackLenF[i] / e.barFrames()} comp."
+                    else if (e.trackBars[i] == 0) "libre" else "${e.trackBars[i]} comp."
+                Text("PISTA ${i + 1} · $label · $lenTxt", color = Color.White, fontWeight = FontWeight.Bold)
                 Row(
                     Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf(1, 2, 4, 8).forEach { b ->
+                    listOf(0, 1, 2, 4, 8).forEach { b ->
                         val on = e.trackBars[i] == b
                         Box(
                             Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(8.dp))
@@ -552,7 +574,8 @@ fun LoopsPanel(e: LooperEngine, selected: Int, ui: ExportUi, onToggleSession: ()
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                "$b", fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                                if (b == 0) "LIBRE" else "$b", fontWeight = FontWeight.Bold,
+                                fontSize = if (b == 0) 11.sp else 15.sp,
                                 color = if (on) Color.Black else if (canEdit) Color.White else Color.Gray
                             )
                         }
