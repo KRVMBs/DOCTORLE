@@ -166,6 +166,28 @@ class LooperEngine(ctx: Context) {
         state.set(t, 3)
     }
 
+    /**
+     * Cambia la duración de una pista que ya tiene audio.
+     * Si se acorta, se corta; si se alarga, el audio se repite hasta llenar los compases.
+     */
+    fun resizeTrack(t: Int, bars: Int) {
+        if (bars <= 0 || state.get(t) != 3 || armedTrack == t) return
+        val d = data[t] ?: return
+        val oldLen = trackLenF[t]
+        if (oldLen <= 0) return
+        val newLen = barFramesOf(t) * bars
+        if (newLen == oldLen) return
+        if (newLen > oldLen) {
+            val nd = ShortArray(newLen)
+            for (i in 0 until newLen) nd[i] = d[i % oldLen]
+            data[t] = nd
+            trackLenF[t] = newLen
+        } else {
+            trackLenF[t] = newLen
+        }
+        trackBars[t] = bars
+    }
+
     /** Compás propio de cada pista (solo si está vacía). */
     fun setTrackSignature(t: Int, b: Int, d: Int) {
         if (state.get(t) != 0 || armedTrack == t) return

@@ -127,6 +127,7 @@ fun Splash(onDone: () -> Unit) {
             Text("LOOPER", fontSize = 46.sp, fontWeight = FontWeight.Bold, color = Color(0xFF00E5FF))
             Text("Creado con Claude + Doctor Le", fontSize = 16.sp, color = Color.White)
             Text("Chile 🇨🇱", fontSize = 14.sp, color = Color.Gray)
+            Text("versión 10", fontSize = 12.sp, color = Color(0xFF666666), modifier = Modifier.padding(top = 18.dp))
         }
     }
 }
@@ -526,6 +527,7 @@ fun SettingsPanel(e: LooperEngine, phones: Boolean, needMic: (() -> Unit) -> Uni
             color = Color.Gray, fontSize = 11.sp
         )
 
+        Text("Looper · versión 10 · Creado con Claude + Doctor Le · Chile", color = Color(0xFF666666), fontSize = 11.sp)
         if (!phones) Text("⚠ Conecta audífonos para evitar acoples", color = Orange)
         e.error?.let { Text(it, color = Red) }
     }
@@ -716,23 +718,32 @@ fun LoopsPanel(e: LooperEngine, selected: Int, ui: ExportUi, onToggleSession: ()
                         }
                     }
                 }
-                Text("Duración en compases", color = Color.Gray, fontSize = 11.sp)
+                Text(
+                    if (st == 3) "Duración en compases (si cambias, se corta o se repite el audio)"
+                    else "Duración en compases",
+                    color = Color.Gray, fontSize = 11.sp
+                )
                 Row(
                     Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    val recorded = st == 3
+                    val realBars = if (recorded) e.trackLenF[i] / e.barFramesOf(i) else -1
                     listOf(0, 1, 2, 4, 8).forEach { b ->
-                        val on = e.trackBars[i] == b
+                        val on = if (recorded) realBars == b else e.trackBars[i] == b
+                        val enabled = st != 2 && e.armedTrack != i && !(recorded && b == 0)
                         Box(
                             Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(8.dp))
                                 .background(if (on) Color.White else Color(0xFF444444))
-                                .clickable(enabled = canEdit) { e.setTrackBars(i, b) },
+                                .clickable(enabled = enabled) {
+                                    if (recorded) e.resizeTrack(i, b) else e.setTrackBars(i, b)
+                                },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 if (b == 0) "LIBRE" else "$b", fontWeight = FontWeight.Bold,
                                 fontSize = if (b == 0) 11.sp else 15.sp,
-                                color = if (on) Color.Black else if (canEdit) Color.White else Color.Gray
+                                color = if (on) Color.Black else if (enabled) Color.White else Color.Gray
                             )
                         }
                     }
