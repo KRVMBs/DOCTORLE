@@ -28,6 +28,8 @@ import kotlin.math.tanh
  * Cada pista: LIBRE (graba hasta STOP) o 1, 2, 4, 8 compases. STOP sincronizado o inmediato.
  * Estados de pista: 0 = vacía, 2 = grabando, 3 = sonando.
  */
+class TrackSnap(val len: Int, val originRel: Long, val pcm: ShortArray)
+
 class LooperEngine(ctx: Context) {
 
     companion object {
@@ -49,8 +51,12 @@ class LooperEngine(ctx: Context) {
     private val chunk = if (burst < 128) burst * 2 else burst
 
     @Volatile var bpm = 100
-    @Volatile var beats = 4
-    @Volatile var denom = 4
+    /** El metrónomo sigue el compás de esta pista (la pista seleccionada). */
+    @Volatile var metroTrack = 0
+    val trackBeats = IntArray(TRACKS) { 4 }
+    val trackDenom = IntArray(TRACKS) { 4 }
+    val beats: Int get() = trackBeats[metroTrack.coerceIn(0, TRACKS - 1)]
+    val denom: Int get() = trackDenom[metroTrack.coerceIn(0, TRACKS - 1)]
     @Volatile var metroOn = true
     @Volatile var metroVol = 0.5f
     @Volatile var monitorOn = true
@@ -122,8 +128,10 @@ class LooperEngine(ctx: Context) {
     private val clickLo = FloatArray(1500) { (sin(2 * PI * 1000 * it / sr) * exp(-it / 300.0)).toFloat() }
 
     // ---- Tiempo ----
-    fun beatFrames(): Double = sr * 60.0 / bpm * 4.0 / denom
-    fun barFrames(): Int = max(1, (beatFrames() * beats).roundToInt())
+    fun beatFramesOf(t: Int): Double = sr * 60.0 / bpm * 4.0 / trackDenom[t]
+    fun barFramesOf(t: Int): Int = max(1, (beatFramesOf(t) * trackBeats[t]).roundToInt())
+    fun beatFrames(): Double = beatFramesOf(metroTrack.coerceIn(0, TRACKS - 1))
+    fun barFrames(): Int = barFramesOf(metroTrack.coerceIn(0, TRACKS - 1))
     fun trackState(i: Int): Int = state.get(i)
     fun hasContent(): Boolean = (0 until TRACKS).any { state.get(it) != 0 }
     fun isRecording(): Boolean = (0 until TRACKS).any { state.get(it) == 2 }
@@ -131,6 +139,38 @@ class LooperEngine(ctx: Context) {
     fun setTrackBars(t: Int, bars: Int) {
         if (state.get(t) != 0 || armedTrack == t) return
         trackBars[t] = bars
+        trackLenF[t] = 0
+        data[t] = null
+    }
+
+    /** Primer instante de las pistas grabadas (referencia para guardar el proyecto). */
+    fun projectBase(): Long {
+        var base = Long.MAX_VALUE
+        for (t in 0 until TRACKS) if (state.get(t) == 3 && trackLenF[t] > 0) base = min(base, trackOrigin[t])
+        return if (base == Long.MAX_VALUE) 0L else base
+    }
+
+    fun snapshotTrack(t: Int, base: Long): TrackSnap? {
+        if (state.get(t) != 3 || trackLenF[t] <= 0) return null
+        val d = data[t] ?: return null
+        val len = min(trackLenF[t], d.size)
+        return TrackSnap(len, trackOrigin[t] - base, d.copyOf(len))
+    }
+
+    /** Carga una pista ya grabada (se usa al abrir un proyecto, con el motor detenido). */
+    fun loadTrack(t: Int, len: Int, originRel: Long, pcm: ShortArray) {
+        state.set(t, 0)
+        data[t] = pcm
+        trackLenF[t] = len
+        trackOrigin[t] = originRel
+        state.set(t, 3)
+    }
+
+    /** Compás propio de cada pista (solo si está vacía). */
+    fun setTrackSignature(t: Int, b: Int, d: Int) {
+        if (state.get(t) != 0 || armedTrack == t) return
+        trackBeats[t] = b
+        trackDenom[t] = d
         trackLenF[t] = 0
         data[t] = null
     }
@@ -151,7 +191,7 @@ class LooperEngine(ctx: Context) {
         undoLen = trackLenF[track]
         undoOrigin = trackOrigin[track]
         val over = overdub && undoState == 3 && data[track] != null && trackLenF[track] > 0
-        val bf = barFrames()
+        val bf = barFramesOf(track)
         val cap = when {
             over -> trackLenF[track]
             trackBars[track] == 0 -> bf * MAX_FREE_BARS
@@ -332,6 +372,7 @@ class LooperEngine(ctx: Context) {
             val sessBuf = ShortArray(chunk)
 
             var barF = barFrames()
+            val barOf = IntArray(TRACKS)
             var pos = 0L
             var counting = countIn
             var lastBeat = -1
@@ -347,6 +388,7 @@ class LooperEngine(ctx: Context) {
             var recLat = 0
             var recFinishAt = 0
             var recLenFinal = 1
+            var recBarF = 1
 
             var hpX = 0f
             var hpY = 0f
@@ -385,8 +427,11 @@ class LooperEngine(ctx: Context) {
                     calProgress = 0
                 }
 
-                barF = barFrames()
-                val beatInBarF = barF.toDouble() / beats
+                val mt = metroTrack.coerceIn(0, TRACKS - 1)
+                for (t in 0 until TRACKS) barOf[t] = barFramesOf(t)
+                barF = barOf[mt]
+                val mBeats = trackBeats[mt]
+                val beatInBarF = barF.toDouble() / mBeats
                 val latFrames = latencyMs * sr / 1000
                 val thrAbs = noiseThr * 32768f
                 val gain = inputGain
@@ -462,10 +507,10 @@ class LooperEngine(ctx: Context) {
                     if (recTrack >= 0 && stopReq) {
                         stopReq = false
                         val f = recFrames
-                        var stopFrames = if (stopSync) max(barF, ((f + barF - 1) / barF) * barF) else max(1, f)
+                        var stopFrames = if (stopSync) max(recBarF, ((f + recBarF - 1) / recBarF) * recBarF) else max(1, f)
                         stopFrames = min(stopFrames, recLen)
                         recLenFinal = if (recFree)
-                            min(recLen, max(barF, ((stopFrames + barF - 1) / barF) * barF))
+                            min(recLen, max(recBarF, ((stopFrames + recBarF - 1) / recBarF) * recBarF))
                         else recLen
                         recFinishAt = stopFrames + recLat
                     }
@@ -477,15 +522,17 @@ class LooperEngine(ctx: Context) {
                         stopPending = false
                     }
 
-                    if (!counting && recTrack < 0 && pos % barF == 0L) {
+                    if (!counting && recTrack < 0) {
                         val a = armedTrack
-                        if (a >= 0) {
+                        if (a >= 0 && pos % barOf[a] == 0L) {
+                            val bA = barOf[a]
+                            recBarF = bA
                             recOver = armedOver
                             recFree = !recOver && trackBars[a] == 0
                             val cap = when {
                                 recOver -> trackLenF[a]
-                                recFree -> barF * MAX_FREE_BARS
-                                else -> barF * trackBars[a]
+                                recFree -> bA * MAX_FREE_BARS
+                                else -> bA * trackBars[a]
                             }
                             var d = data[a]
                             if (d == null || d.size < cap) { d = ShortArray(cap); data[a] = d }
@@ -509,7 +556,7 @@ class LooperEngine(ctx: Context) {
 
                     // Metrónomo
                     val pib = (pos % barF).toInt()
-                    val b = min((pib / beatInBarF).toInt(), beats - 1)
+                    val b = min((pib / beatInBarF).toInt(), mBeats - 1)
                     if (b != lastBeat) {
                         lastBeat = b
                         if (metroOn) { clickIdx = 0; clickAccent = (b == 0) }
@@ -585,7 +632,7 @@ class LooperEngine(ctx: Context) {
                 out.write(outBuf, 0, n)
                 if (!calActive) session?.push(sessBuf, n)
                 position = (pos % barF).toInt()
-                recBar = if (recTrack >= 0) recFrames / barF + 1 else 0
+                recBar = if (recTrack >= 0) recFrames / recBarF + 1 else 0
                 inputLevel = max(peakIn / 32768f, inputLevel * 0.85f)
                 outputLevel = max(peakOut / 32768f, outputLevel * 0.85f)
 
@@ -603,7 +650,7 @@ class LooperEngine(ctx: Context) {
             }
 
             if (recTrack >= 0) {
-                trackLenF[recTrack] = max(barFrames(), recLenFinal.coerceAtMost(max(recFrames, 1)))
+                trackLenF[recTrack] = max(barFramesOf(recTrack), recLenFinal.coerceAtMost(max(recFrames, 1)))
                 state.set(recTrack, 3)
             }
         } catch (ex: Exception) {
