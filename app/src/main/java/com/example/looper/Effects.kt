@@ -35,6 +35,7 @@ class MasterFx(private val sr: Int) {
     private var dw = 0
     private var dTime = 0.3f * sr
     private val apZ = FloatArray(4)
+    private var pPhase = 0f
 
     private class Comb(size: Int) {
         val buf = FloatArray(size)
@@ -75,6 +76,7 @@ class MasterFx(private val sr: Int) {
         apZ.fill(0f)
         lp = 0f; low = 0f; band = 0f
         phase = 0.0; held = 0f; holdCount = 0
+        pPhase = 0f
     }
 
     /** Procesa una muestra normalizada (-1 a 1). */
@@ -96,6 +98,7 @@ class MasterFx(private val sr: Int) {
             6 -> reverb(inp)
             7 -> ring(inp)
             8 -> trem(inp)
+            9 -> pitch(inp)
             else -> inp
         }
         val out = inp * (1f - amt) + wet * amt
@@ -196,6 +199,26 @@ class MasterFx(private val sr: Int) {
         if (phase > 2.0 * PI) phase -= 2.0 * PI
         val m = sin(phase).toFloat()
         return inp * (1f - py) + inp * m * py
+    }
+
+    /** Pitch shifter: x = de -12 a +12 semitonos (centro = 0), y = cantidad de efecto. */
+    private fun pitch(inp: Float): Float {
+        val semis = (px - 0.5f) * 24f
+        val ratio = 2f.pow(semis / 12f)
+        val w = sr * 0.05f
+        pPhase += (1f - ratio) / w
+        if (pPhase >= 1f) pPhase -= 1f
+        if (pPhase < 0f) pPhase += 1f
+        val p1 = pPhase
+        var p2 = pPhase + 0.5f
+        if (p2 >= 1f) p2 -= 1f
+        val s1 = sin(PI * p1).toFloat()
+        val s2 = sin(PI * p2).toFloat()
+        val o = readDelay(1f + p1 * w) * (s1 * s1) + readDelay(1f + p2 * w) * (s2 * s2)
+        dl[dw] = inp
+        advance()
+        val mix = 0.3f + 0.7f * py
+        return inp * (1f - mix) + o * mix
     }
 
     private fun trem(inp: Float): Float {

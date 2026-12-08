@@ -11,8 +11,17 @@ android {
         applicationId = "com.example.looper"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 11
+        versionName = "11"
+    }
+    // Llave fija: así cada APK nuevo se instala encima del anterior sin desinstalar
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
     buildTypes { release { isMinifyEnabled = false } }
     compileOptions {
